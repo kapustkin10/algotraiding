@@ -1,0 +1,39 @@
+# Секреты и конфиги
+.env
+.env.*
+!.env.example
+config/secrets.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+
+# Виртуальные окружения
+venv/
+.venv/
+env/
+
+# PyCharm / IDE
+.idea/
+
+# Данные и логи (генерируются заново при запуске)
+data/*/*.csv
+agent1_analyzer/data/*/*.csv
+data/responses/*.txt
+data/prompts/*.txt
+*.log
+
+# Локальные БД
+*.db
+*.sqlite3
+
+# OS
+.DS_Store
+Thumbs.db
