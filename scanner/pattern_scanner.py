@@ -115,17 +115,22 @@ class PatternScanner:
         if len(df) < bars:
             return False, None
         seg = df.iloc[-bars:]
-        high_decreasing = seg['high'].iloc[0] > seg['high'].iloc[-1]
-        low_increasing = seg['low'].iloc[0] < seg['low'].iloc[-1]
-        if not (high_decreasing and low_increasing):
+        if len(seg) < 4:
             return False, None
 
-        last_close = df['close'].iloc[-1]
-        max_high = seg['high'].max()
-        min_low = seg['low'].min()
+        # The last candle is the breakout candle. Detect convergence on the
+        # preceding candles only, then test the last close against that range.
+        base = seg.iloc[:-1]
+        high_decreasing = float(base['high'].iloc[0]) > float(base['high'].iloc[-1])
+        low_increasing = float(base['low'].iloc[0]) < float(base['low'].iloc[-1])
+        if not (high_decreasing and low_increasing):
+            return False, None
+        last_close = float(seg['close'].iloc[-1])
+        max_high = float(base['high'].max())
+        min_low = float(base['low'].min())
         if last_close > max_high:
             return True, 'long'
-        elif last_close < min_low:
+        if last_close < min_low:
             return True, 'short'
         return False, None
 

@@ -10,19 +10,21 @@ class BybitTrader:
     def __init__(self, account):
         self.account_name = account.name
         self.bybit_env = account.bybit_env
-        self.symbol = settings.symbol
+        self.api_version = account.bybit_api_version
+        self.category = account.bybit_category
+        self.symbol = settings.default_symbol
         self.session = HTTP(
             testnet=self.bybit_env == "testnet",
             demo=self.bybit_env == "demo",
-            api_key=account.api_key,
-            api_secret=account.api_secret,
+            api_key=account.bybit_api_key,
+            api_secret=account.bybit_secret_key,
         )
 
     async def _call(self, fn, **kwargs):
         return await asyncio.to_thread(fn, **kwargs)
 
     async def get_positions(self, symbol: str | None = None):
-        kw = {"category": settings.category}
+        kw = {"category": self.category}
         if symbol:
             kw["symbol"] = symbol
         else:
@@ -33,7 +35,7 @@ class BybitTrader:
         return [p for p in response.get("result", {}).get("list", []) if float(p.get("size") or 0) > 0]
 
     async def get_instrument_rules(self, symbol: str):
-        r = await self._call(self.session.get_instruments_info, category=settings.category, symbol=symbol)
+        r = await self._call(self.session.get_instruments_info, category=self.category, symbol=symbol)
         if r.get("retCode") not in (None, 0):
             raise RuntimeError(f"Bybit instrument: {r.get('retMsg')}")
         items = r.get("result", {}).get("list", [])
@@ -53,7 +55,7 @@ class BybitTrader:
     async def set_leverage(self, symbol: str, leverage: float):
         lev = str(float(leverage))
         try:
-            return await self._call(self.session.set_leverage, category=settings.category, symbol=symbol, buyLeverage=lev, sellLeverage=lev)
+            return await self._call(self.session.set_leverage, category=self.category, symbol=symbol, buyLeverage=lev, sellLeverage=lev)
         except Exception as exc:
             if "not modified" in str(exc).lower():
                 return {"retCode": 0, "retMsg": "already set"}
@@ -67,7 +69,7 @@ class BybitTrader:
             raise ValueError(f"Количество {q} меньше minOrderQty={rules['min_qty']}")
         side = "Buy" if direction.upper() == "LONG" else "Sell"
         params = {
-            "category": settings.category,
+            "category": self.category,
             "symbol": symbol,
             "side": side,
             "orderType": "Limit" if entry is not None else "Market",
@@ -91,7 +93,7 @@ class BybitTrader:
                 continue
             await self._call(
                 self.session.set_trading_stop,
-                category=settings.category,
+                category=self.category,
                 symbol=symbol,
                 tpslMode="Partial",
                 positionIdx=int(position_idx),
@@ -107,7 +109,7 @@ class BybitTrader:
         side = "Sell" if position.get("side") == "Buy" else "Buy"
         return await self._call(
             self.session.place_order,
-            category=settings.category,
+            category=self.category,
             symbol=position["symbol"],
             side=side,
             orderType="Market",
@@ -121,7 +123,7 @@ class BybitTrader:
             return None
         for _ in range(4):
             try:
-                r = await self._call(self.session.get_executions, category=settings.category, symbol=symbol, orderId=order_id, limit=50)
+                r = await self._call(self.session.get_executions, category=self.category, symbol=symbol, orderId=order_id, limit=50)
                 rows = r.get("result", {}).get("list", [])
                 if rows:
                     qty = sum(float(x.get("execQty") or 0) for x in rows)

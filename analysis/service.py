@@ -34,7 +34,18 @@ class AnalysisService:
 
     def __init__(self, ai: ProvodClient | None = None):
         self.ai = ai
-        self.patterns: list[dict] = []
+        self.patterns: list[dict] = [
+            {"id": "double_bottom", "name": "Двойное дно", "type": "figure", "weight_long": 2, "weight_short": 0,
+             "conditions": {"min_bars_between": 5, "max_bars_between": 20, "max_percent_difference": 0.02}},
+            {"id": "double_top", "name": "Двойная вершина", "type": "figure", "weight_long": 0, "weight_short": 2,
+             "conditions": {"min_bars_between": 5, "max_bars_between": 20, "max_percent_difference": 0.02}},
+            {"id": "triangle", "name": "Треугольник (сужение)", "type": "figure", "weight_long": 1, "weight_short": 1,
+             "conditions": {"bars_for_pattern": 10}},
+            {"id": "pinbar", "name": "Пин-бар", "type": "candle", "weight_long": 1, "weight_short": 1,
+             "conditions": {"shadow_percent": 0.6}},
+            {"id": "engulfing", "name": "Поглощение", "type": "candle", "weight_long": 1, "weight_short": 1,
+             "conditions": {}},
+        ]
 
     @staticmethod
     def _tf_score(df) -> tuple[float, float]:
@@ -82,8 +93,12 @@ class AnalysisService:
 
         for tf, df in snapshot.frames.items():
             long_tf, short_tf = self._tf_score(df)
+            pattern_result = scanner.scan(df[["open", "high", "low", "close"]].to_dict("records"))
+            patterns = pattern_result.get("patterns", [])
+            # Figures are part of the technical score as explicit confirmations.
+            long_tf = round(long_tf + float(pattern_result.get("total_long", 0)), 1)
+            short_tf = round(short_tf + float(pattern_result.get("total_short", 0)), 1)
             scores[tf] = (long_tf, short_tf)
-            patterns = scanner.scan(df[["open", "high", "low", "close"]].to_dict("records")).get("patterns", [])
             names = ", ".join(f"{p['name']}:{p['direction']}" for p in patterns) or "нет"
             lines.append(f"{tf}: LONG {long_tf:.1f} | SHORT {short_tf:.1f} | паттерны: {names}")
 
@@ -127,6 +142,8 @@ class AnalysisService:
         # Use 1h as execution frame and 4h as structural confirmation when available.
         frames = [snapshot.frames[k] for k in ("1h", "4h") if k in snapshot.frames]
         if not frames:
+            frames = list(snapshot.frames.values())[:2]
+        if not frames:
             return None
         entry = float(frames[0].iloc[-1].close)
         lookback = 20
@@ -168,12 +185,15 @@ class AnalysisService:
             x = df.iloc[-1]
             ls, ss = self._tf_score(df)
             recent = df.tail(5)[["open", "high", "low", "close", "volume"]].round(6).to_dict("records")
+            pattern_result = PatternScanner(self.patterns).scan(df[["open", "high", "low", "close"]].to_dict("records"))
+            pattern_text = ", ".join(f"{p['name']}:{p['direction']}" for p in pattern_result.get("patterns", [])) or "нет"
             out.extend([
                 f"[{tf}]",
                 f"O={x.open} H={x.high} L={x.low} C={x.close} V={x.volume}",
                 f"RSI={x.rsi:.2f} MACD={x.macd:.5f}/{x.macd_signal:.5f}/{x.macd_hist:.5f}",
                 f"SMA={x.sma_7:.4f}/{x.sma_14:.4f}/{x.sma_28:.4f} EMA={x.ema_9:.4f}/{x.ema_21:.4f}",
                 f"VOLMA={x.volume_sma_5:.4f}/{x.volume_sma_10:.4f} SCORE={ls:.1f}/{ss:.1f}",
+                f"PATTERNS={pattern_text}",
                 f"RECENT={recent}",
             ])
         out.extend(["[POSITION]", position_info or "Нет открытой позиции.", "[NEWS]", news_info or "Новости не предоставлены."])

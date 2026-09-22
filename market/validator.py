@@ -4,7 +4,7 @@ from core.errors import MarketDataError
 
 REQUIRED = ["timestamp","open","high","low","close","volume"]
 
-def validate_ohlcv(name: str, df: pd.DataFrame, minimum: int = 100):
+def validate_ohlcv(name: str, df: pd.DataFrame, minimum: int = 30):
     if df is None or df.empty: raise MarketDataError(f"{name}: пустые данные")
     if len(df) < minimum: raise MarketDataError(f"{name}: мало свечей ({len(df)}, нужно {minimum})")
     missing = [c for c in REQUIRED if c not in df.columns]

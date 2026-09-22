@@ -9,7 +9,7 @@ class TradingService:
         self.max_leverage = max_leverage
         self.min_rr = min_rr
 
-    async def place_signal(self, signal, position_usdt, leverage, direction):
+    async def place_signal(self, signal, position_usdt, leverage, direction, symbol: str | None = None):
         if not signal or direction not in {"LONG", "SHORT"}:
             raise RiskError("Нет корректного торгового сигнала")
         size = float(position_usdt)
@@ -30,7 +30,7 @@ class TradingService:
         if rr < self.min_rr:
             raise RiskError(f"R/R {rr:.2f} ниже минимума {self.min_rr}")
         qty = (size * lev) / entry
-        result = await self.trader.place_order(self.trader.symbol, direction, qty, lev, entry)
+        result = await self.trader.place_order(symbol or self.trader.symbol, direction, qty, lev, entry)
         return result, qty, rr
 
     async def close_position(self, position):

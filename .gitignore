@@ -37,3 +37,6 @@ data/prompts/*.txt
 # OS
 .DS_Store
 Thumbs.db
+
+.env.example
+.env

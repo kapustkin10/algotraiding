@@ -8,21 +8,23 @@ from telegram import Update
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 from config import settings
-from core.state import StateStore
+from core.state import StateStore, TIMEFRAME_INTERVALS
 from market.service import MarketService
 from analysis.service import AnalysisService
 from trading.service import TradingService
-from tg_interface.ui import main_keyboard, signal_keyboard, wait_keyboard, confirm_keyboard, positions_keyboard
+from tg_interface.ui import (
+    main_keyboard, signal_keyboard, wait_keyboard, confirm_keyboard,
+    positions_keyboard, settings_keyboard,
+)
 
 log = logging.getLogger(__name__)
 
 
 class AlgoBot:
-    def __init__(self, market: MarketService, analysis: AnalysisService, accounts):
+    def __init__(self, market: MarketService, accounts):
         self.market = market
-        self.analysis = analysis
         self.accounts = accounts
-        self.state = StateStore()
+        self.state = StateStore(settings.default_symbol)
         self.app: Application | None = None
         self.tasks: list[asyncio.Task] = []
 
@@ -42,18 +44,27 @@ class AlgoBot:
                 log.exception("Admin notification failed")
 
     async def notify(self, account, text, keyboard=None):
-        await self.send(account.telegram_chat_id, text, keyboard)
-        await self.admin(f"👤 {account.name.upper()}\n{text}")
+        try:
+            await self.send(account.telegram_chat_id, text, keyboard)
+        except Exception as exc:
+            log.exception("Telegram notification failed for %s", account.name)
+            await self.admin(f"❌ TELEGRAM ERROR | {account.name} | {type(exc).__name__}: {exc}")
+        await self.admin(f"👤 {account.name}\n{text}")
 
     def trader(self, account):
-        return TradingService(account.trader, settings.max_position_size_usdt, settings.max_leverage, settings.min_risk_reward)
+        return TradingService(
+            account.trader,
+            settings.max_position_size_usdt,
+            settings.max_leverage,
+            settings.min_risk_reward,
+        )
 
     @staticmethod
-    def signal_text(signal, trade, ai=True):
+    def signal_text(symbol, signal, trade, ai=True):
         direction = signal.direction if trade.direction_mode == "AI" else trade.direction_mode
         return (
             ("🤖 AI СИГНАЛ" if ai else "🧪 ТЕХНИЧЕСКИЙ СИГНАЛ (БЕЗ AI)") + "\n\n"
-            f"📊 {settings.symbol}\n\n"
+            f"📊 {symbol}\n\n"
             f"Сигнал: {signal.direction}\n"
             f"Вход: {signal.entry}\nSL: {signal.stop_loss}\n"
             f"TP1: {signal.take_profit_1}\nTP2: {signal.take_profit_2}\nTP3: {signal.take_profit_3}\n\n"
@@ -61,36 +72,61 @@ class AlgoBot:
             f"{signal.rationale or signal.overview}"
         )
 
-    async def run_analysis(self, account, use_ai: bool):
+    async def run_analysis(self, account):
         uid = int(account.telegram_chat_id)
         state = self.state.user(uid)
         async with self.state.lock(uid):
             try:
-                snapshot = await self.market.fetch()
-                technical = self.analysis.technical(snapshot)
+                if account.trader is None:
+                    raise RuntimeError(f"Конфигурация аккаунта не готова: {account.config_error or 'Bybit недоступен'}")
+                snapshot = await self.market.fetch(
+                    state.symbol,
+                    state.timeframes,
+                    category=account.bybit_category,
+                    candles_limit=settings.candles_limit,
+                )
+                technical = account.analysis.technical(snapshot)
                 await self.notify(account, technical.text, main_keyboard(state.ai_enabled))
 
-                # AI-off mode is persistent. A good technical setup still creates a trade proposal,
-                # but the AI is never called. This applies to every future automatic cycle too.
-                if not state.ai_enabled or not use_ai:
-                    self.state.clear_signal(uid)
-                    if technical.should_call_ai:
-                        signal = self.analysis.technical_signal(snapshot, technical)
-                        if signal:
-                            state = self.state.user(uid)
-                            state.pending_signal = signal
-                            state.pending_created_at = time.time()
-                            state.trade.direction_mode = signal.direction
-                            await self.notify(account, self.signal_text(signal, state.trade, ai=False), signal_keyboard())
-                    return
-
+                # AI is optional and isolated per account. Technical analysis is always first.
                 if not technical.should_call_ai:
                     self.state.clear_signal(uid)
                     return
 
-                positions = await account.trader.get_positions(settings.symbol)
+                if not state.ai_enabled:
+                    signal = account.analysis.technical_signal(snapshot, technical)
+                    self.state.clear_signal(uid)
+                    if signal:
+                        state = self.state.user(uid)
+                        state.pending_signal = signal
+                        state.pending_created_at = time.time()
+                        state.trade.direction_mode = signal.direction
+                        await self.notify(
+                            account,
+                            self.signal_text(state.symbol, signal, state.trade, ai=False),
+                            signal_keyboard(),
+                        )
+                    return
+
+                if not account.ai_configured:
+                    self.state.clear_signal(uid)
+                    await self.notify(
+                        account,
+                        "⚠️ Для этого аккаунта PROVOD не настроен. AI не вызван.\nТехнический сетап прошёл фильтр, поэтому можно продолжить без AI.",
+                        main_keyboard(False),
+                    )
+                    state.ai_enabled = False
+                    signal = account.analysis.technical_signal(snapshot, technical)
+                    if signal:
+                        state.pending_signal = signal
+                        state.pending_created_at = time.time()
+                        state.trade.direction_mode = signal.direction
+                        await self.notify(account, self.signal_text(state.symbol, signal, state.trade, ai=False), signal_keyboard())
+                    return
+
+                positions = await account.trader.get_positions(state.symbol)
                 position_info = self.position_text(positions) if positions else "Нет открытой позиции."
-                result = await self.analysis.analyze(snapshot, position_info, technical=technical)
+                result = await account.analysis.analyze(snapshot, position_info, technical=technical)
                 self.state.clear_signal(uid)
                 state = self.state.user(uid)
                 state.pending_signal = result.signal
@@ -98,23 +134,27 @@ class AlgoBot:
                 state.trade.direction_mode = result.signal.direction if result.signal.direction in {"LONG", "SHORT"} else "AI"
 
                 if result.signal.direction == "WAIT":
-                    await self.notify(account, self.signal_text(result.signal, state.trade), wait_keyboard())
+                    await self.notify(account, self.signal_text(state.symbol, result.signal, state.trade), wait_keyboard())
                 else:
-                    await self.notify(account, self.signal_text(result.signal, state.trade), signal_keyboard())
+                    await self.notify(account, self.signal_text(state.symbol, result.signal, state.trade), signal_keyboard())
             except Exception as exc:
                 self.state.clear_signal(uid)
-                msg = f"❌ ОШИБКА АНАЛИЗА | {account.name.upper()} | {type(exc).__name__}: {exc}"
+                msg = f"❌ ОШИБКА АНАЛИЗА | {account.name} | {type(exc).__name__}: {exc}"
                 log.exception(msg)
-                await self.notify(account, msg, main_keyboard())
+                await self.notify(account, msg, main_keyboard(state.ai_enabled))
 
     async def auto_loop(self, account):
         interval = settings.analysis_interval_minutes * 60
-        # Fixed wall-clock schedule from .env: 1m => each minute boundary, 5m => :00/:05/...
         while True:
             now = time.time()
             delay = interval - (now % interval)
             await asyncio.sleep(delay)
-            await self.run_analysis(account, use_ai=self.state.user(int(account.telegram_chat_id)).ai_enabled)
+            try:
+                if account.trader is not None:
+                    await self.run_analysis(account)
+            except Exception:
+                # Never let one account's cycle kill its independent worker.
+                log.exception("Auto analysis crashed for %s", account.name)
 
     def position_text(self, positions):
         if not positions:
@@ -127,7 +167,14 @@ class AlgoBot:
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         account = self.account_by_chat(update.effective_chat.id)
         if account and update.message:
-            await update.message.reply_text(f"Бот готов. Аккаунт: {account.name.upper()}", reply_markup=main_keyboard(self.state.user(update.effective_chat.id).ai_enabled))
+            state = self.state.user(update.effective_chat.id)
+            await update.message.reply_text(
+                f"Бот готов. Аккаунт: {account.name}\n"
+                f"Монета: {state.symbol}\n"
+                f"Таймфреймы: {', '.join(state.timeframes)}\n"
+                f"ИИ: {'ВКЛ' if state.ai_enabled else 'ВЫКЛ'}",
+                reply_markup=main_keyboard(state.ai_enabled),
+            )
 
     async def text(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         account = self.account_by_chat(update.effective_chat.id)
@@ -138,34 +185,44 @@ class AlgoBot:
         msg = update.message.text.strip()
         try:
             if state.input_mode:
-                await self.handle_input(update, state, msg)
+                await self.handle_input(update, state, msg, account)
                 return
+
             if msg == "📊 Анализ рынка":
-                await self.run_analysis(account, state.ai_enabled)
-            elif msg == "🧪 Анализ без ИИ":
-                state.ai_enabled = False
-                await update.message.reply_text("🧪 Режим без AI включён. Хороший технический сетап будет предложен для торговли без вызова AI.", reply_markup=main_keyboard(False))
-                await self.run_analysis(account, use_ai=False)
-            elif msg in {"🧠 ИИ: ВКЛ", "🚫 Без ИИ: ВКЛ"}:
+                await self.run_analysis(account)
+            elif msg == "🪙 Монета":
+                state.input_mode = "symbol"
+                await update.message.reply_text(
+                    f"Текущая монета: {state.symbol}\n\nВведите символ Bybit, например BTCUSDT.\nЕсли такого инструмента нет, запрос будет отклонён.",
+                    reply_markup=settings_keyboard(),
+                )
+            elif msg == "⏱ Таймфреймы":
+                state.input_mode = "timeframes"
+                await update.message.reply_text(
+                    "Введите таймфреймы через пробел.\n"
+                    "Доступны: " + ", ".join(TIMEFRAME_INTERVALS) + "\n\n"
+                    "Например: 1h 4h 1d 1w",
+                    reply_markup=settings_keyboard(),
+                )
+            elif msg in {"🧠 ИИ: ВЫКЛ", "🤖 ИИ: ВКЛ"}:
                 state.ai_enabled = not state.ai_enabled
                 mode = "ВКЛЮЧЕН" if state.ai_enabled else "ВЫКЛЮЧЕН"
                 await update.message.reply_text(
                     f"🧠 Режим AI: {mode}\n\n"
-                    + ("После хорошего технического сетапа AI будет вызываться."
+                    + ("После хорошего технического сетапа будет вызван Provod этого аккаунта."
                        if state.ai_enabled else
-                       "AI больше не будет вызываться после технического анализа, пока ты не включишь его обратно."),
+                       "AI не будет вызываться. При хорошем техническом сетапе бот предложит торговлю напрямую."),
                     reply_markup=main_keyboard(state.ai_enabled),
                 )
-            elif msg == "📈 Мои позиции":
+            elif msg == "📈 Мои позиции" or msg == "🔄 Обновить позиции":
                 await self.show_positions(update, account)
-            elif msg == "🔄 Обновить позиции":
-                await self.show_positions(update, account)
+            elif msg == "↩️ Назад":
+                await update.message.reply_text("Главное меню.", reply_markup=main_keyboard(state.ai_enabled))
             elif msg == "⏭ Пропустить":
                 self.state.clear_signal(uid)
                 await update.message.reply_text("⏭ Сигнал пропущен.", reply_markup=main_keyboard(state.ai_enabled))
             elif msg.startswith("❌ Закрыть "):
-                symbol = msg.removeprefix("❌ Закрыть ").strip()
-                await self.close_selected(update, account, symbol)
+                await self.close_selected(update, account, msg.removeprefix("❌ Закрыть ").strip())
             elif msg == "💰 Размер позиции" and state.pending_signal:
                 state.input_mode = "size"
                 await update.message.reply_text(f"Введите размер в USDT (до {settings.max_position_size_usdt}):", reply_markup=signal_keyboard())
@@ -184,12 +241,36 @@ class AlgoBot:
                 await self.execute_order(update, account)
         except Exception as exc:
             log.exception("handler failed")
-            await update.message.reply_text(f"❌ ОШИБКА | {type(exc).__name__}: {exc}", reply_markup=main_keyboard(state.ai_enabled))
-            await self.admin(f"❌ ОШИБКА | {account.name.upper()} | {type(exc).__name__}: {exc}")
+            await update.message.reply_text(
+                f"❌ ОШИБКА | {type(exc).__name__}: {exc}",
+                reply_markup=main_keyboard(state.ai_enabled),
+            )
+            await self.admin(f"❌ ОШИБКА | {account.name} | {type(exc).__name__}: {exc}")
 
-    async def handle_input(self, update, state, msg):
+    async def handle_input(self, update, state, msg, account):
         mode = state.input_mode
         try:
+            if mode == "symbol":
+                symbol = await self.market.validate_symbol(msg, category=account.bybit_category)
+                state.symbol = symbol
+                state.input_mode = None
+                await update.message.reply_text(f"✅ Монета установлена: {symbol}", reply_markup=main_keyboard(state.ai_enabled))
+                return
+
+            if mode == "timeframes":
+                # Preserve the capital M in 1M (monthly); lowercasing would turn it into 1m.
+                raw = msg.replace(",", " ").split()
+                values = tuple(
+                    dict.fromkeys(tf if tf == "1M" else tf.lower() for tf in raw)
+                )
+                unknown = [tf for tf in values if tf not in TIMEFRAME_INTERVALS]
+                if not values or unknown:
+                    raise ValueError("Неизвестные таймфреймы: " + ", ".join(unknown) + ". Доступны: " + ", ".join(TIMEFRAME_INTERVALS))
+                state.timeframes = values
+                state.input_mode = None
+                await update.message.reply_text(f"✅ Таймфреймы: {', '.join(values)}", reply_markup=main_keyboard(state.ai_enabled))
+                return
+
             if mode == "size":
                 value = float(msg.replace(",", "."))
                 if value <= 0 or value > settings.max_position_size_usdt:
@@ -206,17 +287,15 @@ class AlgoBot:
                     raise ValueError("нужно ровно 4 числа: SL TP1 TP2 TP3")
                 s = state.pending_signal
                 s.stop_loss, s.take_profit_1, s.take_profit_2, s.take_profit_3 = vals
-                self.analysis.validate_signal(s)
+                account.analysis.validate_signal(s)
             else:
                 raise ValueError("неизвестный режим ввода")
             state.input_mode = None
             await update.message.reply_text("✅ Сохранено.", reply_markup=signal_keyboard())
         except Exception as exc:
             state.input_mode = None
-            await update.message.reply_text(f"❌ {exc}", reply_markup=signal_keyboard())
-            account = self.account_by_chat(update.effective_chat.id)
-            if account:
-                await self.admin(f"❌ ОШИБКА ВВОДА | {account.name.upper()} | {type(exc).__name__}: {exc}")
+            await update.message.reply_text(f"❌ {exc}", reply_markup=signal_keyboard() if state.pending_signal else main_keyboard(state.ai_enabled))
+            await self.admin(f"❌ ОШИБКА ВВОДА | {account.name} | {type(exc).__name__}: {exc}")
 
     async def prepare_order(self, update, account):
         state = self.state.user(update.effective_chat.id)
@@ -228,7 +307,7 @@ class AlgoBot:
             raise ValueError(f"R/R {rr:.2f} ниже {settings.min_risk_reward}")
         text = (
             "⚠️ ПОДТВЕРЖДЕНИЕ СДЕЛКИ\n\n"
-            f"{settings.symbol}\nНаправление: {direction}\nРазмер: {state.trade.position_usdt:.2f} USDT\n"
+            f"{state.symbol}\nНаправление: {direction}\nРазмер: {state.trade.position_usdt:.2f} USDT\n"
             f"Плечо: {state.trade.leverage:.1f}x\nВход: {signal.entry}\nSL: {signal.stop_loss}\n"
             f"TP1: {signal.take_profit_1}\nTP2: {signal.take_profit_2}\nTP3: {signal.take_profit_3}\nR/R: {rr:.2f}\n\n"
             "Отправить ордер на Bybit?"
@@ -240,37 +319,53 @@ class AlgoBot:
         state = self.state.user(uid)
         signal = state.pending_signal
         direction = signal.direction if state.trade.direction_mode == "AI" else state.trade.direction_mode
-        result, qty, rr = await self.trader(account).place_signal(signal, state.trade.position_usdt, state.trade.leverage, direction)
+        if account.trader is None:
+            raise RuntimeError(f"Аккаунт {account.name}: Bybit не настроен")
+        result, qty, rr = await self.trader(account).place_signal(
+            signal, state.trade.position_usdt, state.trade.leverage, direction, symbol=state.symbol
+        )
         order_id = result.get("result", {}).get("orderId")
-        # The entry order is asynchronous. We configure TP/SL after a short wait if the position appears.
         position = None
         for _ in range(10):
-            positions = await account.trader.get_positions(settings.symbol)
+            positions = await account.trader.get_positions(state.symbol)
             position = next((p for p in positions if p.get("side") == ("Buy" if direction == "LONG" else "Sell")), None)
             if position:
                 break
             await asyncio.sleep(0.5)
         if position:
             try:
-                await account.trader.set_partial_tpsl(settings.symbol, int(position.get("positionIdx", 0)), float(position["size"]), signal.take_profit_1, signal.take_profit_2, signal.take_profit_3, signal.stop_loss)
+                await account.trader.set_partial_tpsl(
+                    state.symbol,
+                    int(position.get("positionIdx", 0)),
+                    float(position["size"]),
+                    signal.take_profit_1,
+                    signal.take_profit_2,
+                    signal.take_profit_3,
+                    signal.stop_loss,
+                )
             except Exception as exc:
-                await self.admin(f"⚠️ TP/SL ERROR | {account.name.upper()} | {type(exc).__name__}: {exc}")
+                await self.admin(f"⚠️ TP/SL ERROR | {account.name} | {type(exc).__name__}: {exc}")
         else:
-            await self.admin(f"⚠️ TP/SL НЕ УСТАНОВЛЕНЫ | {account.name.upper()} | ордер {order_id or '—'} ещё не сформировал позицию")
-        text = f"✅ ОРДЕР ОТПРАВЛЕН\n\n{settings.symbol}\nНаправление: {direction}\nРазмер: {qty:.8f}\nOrder ID: {order_id or '—'}\nR/R: {rr:.2f}"
+            await self.admin(f"⚠️ TP/SL НЕ УСТАНОВЛЕНЫ | {account.name} | ордер {order_id or '—'} ещё не сформировал позицию")
+        text = f"✅ ОРДЕР ОТПРАВЛЕН\n\n{state.symbol}\nНаправление: {direction}\nРазмер: {qty:.8f}\nOrder ID: {order_id or '—'}\nR/R: {rr:.2f}"
         self.state.clear_signal(uid)
         await self.notify(account, text, main_keyboard(self.state.user(uid).ai_enabled))
 
     async def show_positions(self, update, account):
-        positions = await account.trader.get_positions(settings.symbol)
+        if account.trader is None:
+            await update.message.reply_text(f"❌ Аккаунт {account.name}: {account.config_error or 'Bybit не настроен'}", reply_markup=main_keyboard(self.state.user(update.effective_chat.id).ai_enabled))
+            return
+        positions = await account.trader.get_positions()
         if not positions:
             await update.message.reply_text("📈 ПОЗИЦИИ\n\nНет открытых позиций.", reply_markup=main_keyboard(self.state.user(update.effective_chat.id).ai_enabled))
             return
         text = "📈 ПОЗИЦИИ\n\n" + self.position_text(positions)
-        symbols = [str(p.get("symbol")) for p in positions]
+        symbols = list(dict.fromkeys(str(p.get("symbol")) for p in positions))
         await update.message.reply_text(text, reply_markup=positions_keyboard(symbols))
 
     async def close_selected(self, update, account, symbol):
+        if account.trader is None:
+            raise RuntimeError(f"Аккаунт {account.name}: Bybit не настроен")
         positions = await account.trader.get_positions(symbol)
         if not positions:
             await update.message.reply_text(f"Нет открытой позиции {symbol}.", reply_markup=main_keyboard(self.state.user(update.effective_chat.id).ai_enabled))
@@ -291,10 +386,10 @@ class AlgoBot:
             "✅ ПОЗИЦИЯ ЗАКРЫТА\n\n"
             f"{symbol}\nНаправление: {'LONG' if side == 'Buy' else 'SHORT'}\nРазмер: {qty:g}\n"
             f"Вход: {entry:g}\nВыход: {exit_price:g}\n"
-            f"Разница цены: {price_diff:+.6f} USDT\nРазница: {pct:+.3f}%\n"
+            f"Разница цены: {price_diff:+.6f}\nРазница: {pct:+.3f}%\n"
             f"PnL до комиссий: {pnl:+.6f} USDT"
         )
-        await self.notify(account, text, main_keyboard(self.state.user(uid).ai_enabled))
+        await self.notify(account, text, main_keyboard(self.state.user(update.effective_chat.id).ai_enabled))
 
     async def run(self):
         self.app = ApplicationBuilder().token(settings.telegram_token).build()
@@ -303,6 +398,9 @@ class AlgoBot:
         await self.app.initialize()
         await self.app.start()
         await self.app.updater.start_polling()
+        for account in self.accounts:
+            if account.config_error:
+                await self.notify(account, f"⚠️ АККАУНТ {account.name} НЕ ЗАПУЩЕН\n{account.config_error}", main_keyboard(False))
         self.tasks = [asyncio.create_task(self.auto_loop(a)) for a in self.accounts]
         try:
             await asyncio.Event().wait()
