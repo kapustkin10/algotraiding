@@ -65,6 +65,8 @@ class MarketService:
                 df = df[["timestamp", "open", "high", "low", "close", "volume"]]
             else:
                 interval = intervals[tf]
+                if interval is None:
+                    raise MarketDataError(f"Для {tf} нет нативного Bybit interval")
                 df = await fetch(symbol, interval, candles_limit, category=category)
 
             validate_ohlcv(tf, df)

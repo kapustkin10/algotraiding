@@ -7,21 +7,47 @@ import requests
 
 from core.errors import MarketDataError
 
-MARKET_URL = "https://api.bybit.com"
+MARKET_URLS = (
+    "https://api.bybit.com",
+    "https://api.bytick.com",
+)
+REQUEST_TIMEOUT = (5, 30)
+MAX_ATTEMPTS = 3
 
 
-def _get(url: str, params: dict):
-    try:
-        response = requests.get(url, params=params, timeout=15)
-        response.raise_for_status()
-        payload = response.json()
-    except requests.RequestException as exc:
-        raise MarketDataError(f"Bybit market data: {exc}") from exc
-    except ValueError as exc:
-        raise MarketDataError(f"Bybit market data: некорректный JSON: {exc}") from exc
-    if payload.get("retCode") != 0:
-        raise MarketDataError(f"Bybit market data: {payload.get('retMsg')} ({payload.get('retCode')})")
-    return payload
+def _get(path: str, params: dict):
+    last_exc = None
+    for base_url in MARKET_URLS:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = requests.get(
+                    f"{base_url}{path}",
+                    params=params,
+                    timeout=REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if payload.get("retCode") != 0:
+                    raise MarketDataError(
+                        f"Bybit market data: {payload.get('retMsg')} ({payload.get('retCode')})"
+                    )
+                return payload
+            except MarketDataError:
+                raise
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt < MAX_ATTEMPTS:
+                    awaitable_sleep = 0.5 * attempt
+                    import time
+                    time.sleep(awaitable_sleep)
+                    continue
+                break
+            except ValueError as exc:
+                raise MarketDataError(f"Bybit market data: некорректный JSON: {exc}") from exc
+    raise MarketDataError(
+        f"Bybit market data: не удалось подключиться к API после {MAX_ATTEMPTS} попыток "
+        f"на каждом endpoint: {last_exc}"
+    )
 
 
 def _get_kline(url: str, params: dict) -> pd.DataFrame:
@@ -39,7 +65,7 @@ def _get_kline(url: str, params: dict) -> pd.DataFrame:
 
 async def validate_symbol(symbol: str, category: str = "linear") -> None:
     params = {"category": category, "symbol": symbol.upper()}
-    payload = await asyncio.to_thread(_get, f"{MARKET_URL}/v5/market/instruments-info", params)
+    payload = await asyncio.to_thread(_get, "/v5/market/instruments-info", params)
     items = payload.get("result", {}).get("list", [])
     if not items:
         raise MarketDataError(f"Такой инструмент не найден на Bybit: {symbol.upper()}")
@@ -55,4 +81,4 @@ async def fetch(symbol: str, interval: str, limit: int, category: str = "linear"
         "interval": interval,
         "limit": min(max(int(limit), 1), 1000),
     }
-    return await asyncio.to_thread(_get_kline, f"{MARKET_URL}/v5/market/kline", params)
+    return await asyncio.to_thread(_get_kline, "/v5/market/kline", params)

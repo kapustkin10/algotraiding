@@ -24,15 +24,108 @@ class BybitTrader:
         return await asyncio.to_thread(fn, **kwargs)
 
     async def get_positions(self, symbol: str | None = None):
-        kw = {"category": self.category}
-        if symbol:
-            kw["symbol"] = symbol
+        """Get open linear positions reliably for mainnet/testnet/demo.
+
+        Important: Demo Trading supports this endpoint, but we deliberately do
+        not send ``limit=200`` here. The endpoint defaults to a valid limit and
+        omitting optional parameters avoids an unnecessary source of 400s on
+        some demo-account/API combinations.
+        """
+        import hashlib
+        import hmac
+        import time
+        from urllib.parse import urlencode
+        import requests
+
+        normalized = symbol.strip().upper() if symbol else None
+        errors: list[str] = []
+
+        if self.category != "linear":
+            raise RuntimeError(f"Bybit positions: unsupported category={self.category}")
+
+        # First use the official pybit connector with the minimal documented
+        # request. If that fails, make the exact same V5 request directly. This
+        # protects the analysis cycle from connector-specific request issues.
+        requests_to_try: list[dict] = []
+        if normalized:
+            requests_to_try.append({"category": "linear", "symbol": normalized})
+            requests_to_try.append({"category": "linear", "settleCoin": "USDT"})
         else:
-            kw["settleCoin"] = "USDT"
-        response = await self._call(self.session.get_positions, **kw)
-        if response.get("retCode") not in (None, 0):
-            raise RuntimeError(f"Bybit positions: {response.get('retMsg')} ({response.get('retCode')})")
-        return [p for p in response.get("result", {}).get("list", []) if float(p.get("size") or 0) > 0]
+            requests_to_try.append({"category": "linear", "settleCoin": "USDT"})
+
+        async def pybit_request(params):
+            return await self._call(self.session.get_positions, **params)
+
+        async def raw_request(params):
+            recv_window = "5000"
+            timestamp = str(int(time.time() * 1000))
+            query = urlencode(sorted(params.items()))
+            payload = timestamp + self.session.api_key + recv_window + query
+            signature = hmac.new(
+                self.session.api_secret.encode("utf-8"),
+                payload.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if self.bybit_env == "demo":
+                base_url = "https://api-demo.bybit.com"
+            elif self.bybit_env == "testnet":
+                base_url = "https://api-testnet.bybit.com"
+            else:
+                base_url = "https://api.bybit.com"
+            headers = {
+                "X-BAPI-API-KEY": self.session.api_key,
+                "X-BAPI-TIMESTAMP": timestamp,
+                "X-BAPI-RECV-WINDOW": recv_window,
+                "X-BAPI-SIGN": signature,
+                "X-BAPI-SIGN-TYPE": "2",
+            }
+            return await asyncio.to_thread(
+                lambda: requests.get(
+                    base_url + "/v5/position/list",
+                    params=params,
+                    headers=headers,
+                    timeout=15,
+                ).json()
+            )
+
+        response = None
+        for params in requests_to_try:
+            # pybit attempt
+            try:
+                candidate = await pybit_request(params)
+                if candidate.get("retCode") in (None, 0):
+                    response = candidate
+                    break
+                errors.append(f"pybit retCode={candidate.get('retCode')} retMsg={candidate.get('retMsg')} params={params}")
+            except Exception as exc:
+                errors.append(f"pybit {type(exc).__name__}: {exc}; params={params}")
+
+            # Direct V5 fallback
+            try:
+                candidate = await raw_request(params)
+                if candidate.get("retCode") in (None, 0):
+                    response = candidate
+                    break
+                errors.append(f"raw retCode={candidate.get('retCode')} retMsg={candidate.get('retMsg')} params={params}")
+            except Exception as exc:
+                errors.append(f"raw {type(exc).__name__}: {exc}; params={params}")
+
+        if response is None:
+            raise RuntimeError(
+                "Bybit positions: не удалось получить позиции. "
+                + " | ".join(errors)
+            )
+
+        positions = [
+            p for p in response.get("result", {}).get("list", [])
+            if float(p.get("size") or 0) > 0
+        ]
+        if normalized:
+            positions = [
+                p for p in positions
+                if str(p.get("symbol", "")).upper() == normalized
+            ]
+        return positions
 
     async def get_instrument_rules(self, symbol: str):
         r = await self._call(self.session.get_instruments_info, category=self.category, symbol=symbol)

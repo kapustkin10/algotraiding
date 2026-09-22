@@ -39,4 +39,3 @@ data/prompts/*.txt
 Thumbs.db
 
 .env.example
-.env

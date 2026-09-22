@@ -5,21 +5,12 @@ from dataclasses import dataclass, field
 
 
 DEFAULT_TIMEFRAMES = (
-    "1m",
-    "3m",
-    "5m",
-    "15m",
-    "30m",
     "1h",
-    "2h",
     "4h",
-    "6h",
-    "12h",
     "1d",
-    "3d",
     "1w",
-    "1M",
 )
+
 TIMEFRAME_INTERVALS = {
     "1m": "1",
     "3m": "3",
@@ -32,11 +23,13 @@ TIMEFRAME_INTERVALS = {
     "6h": "360",
     "12h": "720",
     "1d": "D",
-    # 3d is built from daily candles because Bybit V5 has no native 3-day interval.
+    # Bybit has no native 3d interval; MarketService aggregates daily candles.
     "3d": None,
     "1w": "W",
     "1M": "M",
 }
+
+AVAILABLE_TIMEFRAMES = tuple(TIMEFRAME_INTERVALS.keys())
 
 
 @dataclass

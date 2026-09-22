@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import pandas as pd
+
 from core.errors import AIError
 from models.signal import Signal, parse_signal_response
 from scanner.pattern_scanner import PatternScanner
@@ -56,7 +58,13 @@ class AnalysisService:
 
         # Trend versus moving averages.
         for col in ("sma_7", "sma_14", "sma_28", "ema_9", "ema_21"):
-            v = float(x[col])
+            value = x[col]
+            # A long timeframe may not have enough candles for SMA28.
+            # Do not turn an unavailable indicator into an exception or a
+            # false bullish/bearish point.
+            if value is None or not pd.notna(value):
+                continue
+            v = float(value)
             if close > v:
                 long_score += 1
             elif close < v:
@@ -77,7 +85,11 @@ class AnalysisService:
 
         # Volume confirmation.
         vol = float(x.volume)
-        vol_ma = float(x.volume_sma_10)
+        vol_ma_value = x.volume_sma_10
+        if vol_ma_value is None or not pd.notna(vol_ma_value):
+            vol_ma = 0.0
+        else:
+            vol_ma = float(vol_ma_value)
         if vol_ma > 0 and vol > vol_ma:
             if close > float(df.iloc[-2].close):
                 long_score += 1

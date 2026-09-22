@@ -124,6 +124,9 @@ class AlgoBot:
                         await self.notify(account, self.signal_text(state.symbol, signal, state.trade, ai=False), signal_keyboard())
                     return
 
+                # Position state is mandatory for the AI prompt. An empty list is
+                # valid (the AI must know that there is no open position), but an
+                # API error is fatal for this AI cycle and must not be bypassed.
                 positions = await account.trader.get_positions(state.symbol)
                 position_info = self.position_text(positions) if positions else "Нет открытой позиции."
                 result = await account.analysis.analyze(snapshot, position_info, technical=technical)
@@ -160,7 +163,9 @@ class AlgoBot:
         if not positions:
             return "Нет открытых позиций."
         return "\n".join(
-            f"{p.get('symbol')} {p.get('side')} size={p.get('size')} entry={p.get('avgPrice')} PnL={p.get('unrealisedPnl')}"
+            f"{p.get('symbol')} {p.get('side')} size={p.get('size')} "
+            f"entry={p.get('avgPrice')} leverage={p.get('leverage') or '—'} "
+            f"PnL={p.get('unrealisedPnl')}"
             for p in positions
         )
 
@@ -326,9 +331,13 @@ class AlgoBot:
         )
         order_id = result.get("result", {}).get("orderId")
         position = None
+        position_lookup_error = None
         for _ in range(10):
-            positions = await account.trader.get_positions(state.symbol)
-            position = next((p for p in positions if p.get("side") == ("Buy" if direction == "LONG" else "Sell")), None)
+            try:
+                positions = await account.trader.get_positions(state.symbol)
+                position = next((p for p in positions if p.get("side") == ("Buy" if direction == "LONG" else "Sell")), None)
+            except Exception as exc:
+                position_lookup_error = exc
             if position:
                 break
             await asyncio.sleep(0.5)
@@ -346,7 +355,8 @@ class AlgoBot:
             except Exception as exc:
                 await self.admin(f"⚠️ TP/SL ERROR | {account.name} | {type(exc).__name__}: {exc}")
         else:
-            await self.admin(f"⚠️ TP/SL НЕ УСТАНОВЛЕНЫ | {account.name} | ордер {order_id or '—'} ещё не сформировал позицию")
+            detail = f"ошибка получения позиции: {position_lookup_error}" if position_lookup_error else "позиция ещё не сформирована"
+            await self.admin(f"⚠️ TP/SL НЕ УСТАНОВЛЕНЫ | {account.name} | ордер {order_id or '—'} | {detail}")
         text = f"✅ ОРДЕР ОТПРАВЛЕН\n\n{state.symbol}\nНаправление: {direction}\nРазмер: {qty:.8f}\nOrder ID: {order_id or '—'}\nR/R: {rr:.2f}"
         self.state.clear_signal(uid)
         await self.notify(account, text, main_keyboard(self.state.user(uid).ai_enabled))
