@@ -3,7 +3,7 @@
 Один общий Telegram bot token:
 TELEGRAM_BOT_TOKEN=...
 ADMIN_CHAT_ID=...
-TRADING_ACCOUNTS=VADIM,MISHA
+TRADING_ACCOUNTS=VADIM,MAT,MISHA
 
 Для каждого человека имя добавляется ПОСЛЕ общей части:
 
@@ -16,7 +16,7 @@ BYBIT_CATEGORY_VADIM=linear
 PROVOD_API_KEY_VADIM=...
 PROVOD_BASE_URL_VADIM=https://api.provod.ai/v1
 PROVOD_MODEL_VADIM=deepseek/deepseek-v4-flash
-PROVOD_MAX_TOKENS_VADIM=1800
+PROVOD_MAX_TOKENS_VADIM=10000
 
 TELEGRAM_CHAT_MISHA=...
 BYBIT_API_KEY_MISHA=...
@@ -27,7 +27,7 @@ BYBIT_CATEGORY_MISHA=linear
 PROVOD_API_KEY_MISHA=...
 PROVOD_BASE_URL_MISHA=https://api.provod.ai/v1
 PROVOD_MODEL_MISHA=deepseek/deepseek-v4-flash
-PROVOD_MAX_TOKENS_MISHA=1800
+PROVOD_MAX_TOKENS_MISHA=10000
 
 Общие:
 TRADE_SYMBOL=XMRUSDT
@@ -42,6 +42,6 @@ STATE_DB_FILE=data/state.sqlite3
 STATS_CSV_FILE=data/statistics/trades.csv
 
 ВАЖНО:
-- Реальный .env в архив не включён.
+- Реальный .env не нужен в Railway-архиве; задавайте секреты через Service → Variables.
 - Старые BYBIT_VADIM_API_KEY / BYBIT_VADIM_SECRET_KEY / BYBIT_VADIM_ENV поддерживаются как fallback для миграции.
 - Старый общий PROVOD_API_KEY при двух аккаунтах НЕ используется специально: Provod теперь действительно независим для каждого человека.

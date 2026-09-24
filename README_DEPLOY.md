@@ -7,7 +7,7 @@ The application uses one Telegram bot token, while **Telegram chat, Bybit creden
 Set account names in:
 
 ```env
-TRADING_ACCOUNTS=VADIM,MISHA
+TRADING_ACCOUNTS=VADIM,MAT,MISHA
 ```
 
 For every name `<NAME>` use:
@@ -22,13 +22,13 @@ BYBIT_CATEGORY_<NAME>=linear
 PROVOD_API_KEY_<NAME>=...
 PROVOD_BASE_URL_<NAME>=https://api.provod.ai/v1
 PROVOD_MODEL_<NAME>=...
-PROVOD_MAX_TOKENS_<NAME>=1800
+PROVOD_MAX_TOKENS_<NAME>=10000
 ```
 
 Example:
 
 ```env
-TRADING_ACCOUNTS=VADIM,MISHA
+TRADING_ACCOUNTS=VADIM,MAT,MISHA
 TELEGRAM_CHAT_VADIM=111
 BYBIT_API_KEY_VADIM=...
 BYBIT_SECRET_KEY_VADIM=...
@@ -63,4 +63,4 @@ A symbol is checked against Bybit public `instruments-info` before it is accepte
 
 ## Important
 
-Do not commit `.env`. Use `.env.example` as the template and keep real keys only in the server environment.
+Do not commit `.env`. For Railway, put the real values into Service → Variables. The application supports optional `PROVOD_MAX_TOKENS_<NAME>` and `PROVOD_TIMEOUT_SECONDS_<NAME>`; defaults are 10000 and 120 seconds.

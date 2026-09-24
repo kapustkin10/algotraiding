@@ -33,8 +33,31 @@ class AlgoBot:
         return next((a for a in self.accounts if a.telegram_chat_id == sid), None)
 
     async def send(self, chat_id, text, reply_markup=None):
-        if self.app and chat_id:
+        if not self.app or not chat_id:
+            return
+        # Telegram message text is limited; split long diagnostics/reports safely.
+        limit = 4000
+        text = str(text)
+        if len(text) <= limit:
             await self.app.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+            return
+        parts = []
+        remaining = text
+        while remaining:
+            if len(remaining) <= limit:
+                parts.append(remaining)
+                break
+            cut = remaining.rfind("\n", 0, limit)
+            if cut < 1000:
+                cut = limit
+            parts.append(remaining[:cut])
+            remaining = remaining[cut:].lstrip("\n")
+        for index, part in enumerate(parts):
+            await self.app.bot.send_message(
+                chat_id=chat_id,
+                text=part,
+                reply_markup=reply_markup if index == len(parts) - 1 else None,
+            )
 
     async def admin(self, text):
         if settings.admin_chat_id:
@@ -62,14 +85,29 @@ class AlgoBot:
     @staticmethod
     def signal_text(symbol, signal, trade, ai=True):
         direction = signal.direction if trade.direction_mode == "AI" else trade.direction_mode
-        return (
+        header = (
             ("🤖 AI СИГНАЛ" if ai else "🧪 ТЕХНИЧЕСКИЙ СИГНАЛ (БЕЗ AI)") + "\n\n"
             f"📊 {symbol}\n\n"
             f"Сигнал: {signal.direction}\n"
-            f"Вход: {signal.entry}\nSL: {signal.stop_loss}\n"
-            f"TP1: {signal.take_profit_1}\nTP2: {signal.take_profit_2}\nTP3: {signal.take_profit_3}\n\n"
-            f"Размер: {trade.position_usdt:.2f} USDT\nПлечо: {trade.leverage:.1f}x\nНаправление: {direction}\n\n"
-            f"{signal.rationale or signal.overview}"
+        )
+        if signal.direction in {"LONG", "SHORT"}:
+            levels = (
+                f"Вход: {signal.entry}\n"
+                f"SL: {signal.stop_loss}\n"
+                f"TP1: {signal.take_profit_1}\n"
+                f"TP2: {signal.take_profit_2}\n"
+                f"TP3: {signal.take_profit_3}\n\n"
+            )
+        else:
+            levels = ""
+        body = signal.rationale or signal.overview
+        return (
+            header
+            + levels
+            + f"Размер: {trade.position_usdt:.2f} USDT\n"
+            f"Плечо: {trade.leverage:.1f}x\n"
+            f"Направление: {direction}\n"
+            + (f"\n{body}" if body else "")
         )
 
     async def run_analysis(self, account):

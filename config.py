@@ -32,6 +32,7 @@ class AccountConfig:
     provod_base_url: str
     provod_model: str
     provod_max_tokens: int
+    provod_timeout_seconds: int
     config_error: str = ""
 
 
@@ -98,7 +99,8 @@ class Settings:
             provod_key = env("PROVOD_API_KEY")
         provod_base_url = env(f"PROVOD_BASE_URL_{upper}", env("PROVOD_BASE_URL", "https://api.provod.ai/v1"))
         provod_model = env(f"PROVOD_MODEL_{upper}", env("PROVOD_MODEL", "deepseek/deepseek-v4-flash"))
-        provod_max_tokens = env_int(f"PROVOD_MAX_TOKENS_{upper}", env_int("PROVOD_MAX_TOKENS", 1800))
+        provod_max_tokens = max(4096, env_int(f"PROVOD_MAX_TOKENS_{upper}", env_int("PROVOD_MAX_TOKENS", 10000)))
+        provod_timeout_seconds = max(30, env_int(f"PROVOD_TIMEOUT_SECONDS_{upper}", env_int("PROVOD_TIMEOUT_SECONDS", 120)))
 
         errors = []
         if not chat_id:
@@ -122,6 +124,7 @@ class Settings:
             provod_base_url=provod_base_url,
             provod_model=provod_model,
             provod_max_tokens=provod_max_tokens,
+            provod_timeout_seconds=provod_timeout_seconds,
             config_error="; ".join(errors),
         )
 

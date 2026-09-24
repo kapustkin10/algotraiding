@@ -44,8 +44,18 @@ def _num(text: Optional[str]) -> Optional[float]:
 
 
 def _search(pattern: str, text: str) -> Optional[str]:
-    m = re.search(pattern, text, re.IGNORECASE | re.UNICODE)
+    m = re.search(pattern, text, re.IGNORECASE | re.UNICODE | re.MULTILINE)
     return m.group(1).strip() if m else None
+
+
+def _label_num(text: str, labels: list[str]) -> Optional[float]:
+    # Accept normal text, Markdown bold, optional colon, brackets and English
+    # labels. Models occasionally vary formatting even when the semantic field
+    # is present.
+    label = "(?:" + "|".join(labels) + ")"
+    # Accept normal text plus common Markdown/em-dash separators.
+    pattern = rf"(?:[*_]+)?{label}(?:[*_]+)?\s*(?:[:=–—-]\s*)?(?:[*_]+)?(?:\[\s*)?(-?\d+(?:[\.,]\d+)?)(?:\s*\])?(?:[*_]+)?"
+    return _num(_search(pattern, text))
 
 
 def _section(start_pattern: str, end_pattern: Optional[str], text: str) -> str:
@@ -70,7 +80,10 @@ def parse_signal_response(response_text: str) -> Signal:
     """
     text = response_text or ""
 
-    direction_raw = _search(r"2\.\s*СИГНАЛ\s*\n?\s*([A-ZА-Я]+)", text)
+    direction_raw = _search(
+        r"(?:[*_`#]+\s*)?2\.\s*(?:[*_`#]+\s*)?СИГНАЛ(?:[*_`#]+)?\s*\n\s*([A-ZА-Я]+)",
+        text,
+    )
     if not direction_raw:
         # fallback: ищем отдельно стоящее LONG/SHORT/WAIT где угодно в тексте
         direction_raw = _search(r"\b(LONG|SHORT|WAIT)\b", text)
@@ -78,17 +91,17 @@ def parse_signal_response(response_text: str) -> Signal:
     if direction not in ("LONG", "SHORT", "WAIT"):
         direction = "WAIT"
 
-    overview = _section(r"1\.\s*ОБЩАЯ КАРТИНА[^\n]*", r"2\.\s*СИГНАЛ", text)
+    overview = _section(r"(?:[*_`#]+\s*)?1\.\s*(?:[*_`#]+\s*)?ОБЩАЯ КАРТИНА", r"(?:[*_`#]+\s*)?2\.\s*(?:[*_`#]+\s*)?СИГНАЛ", text)
     # Конец обоснования — ближайший из разделов 5 или 6.
-    rationale = _section(r"4\.\s*ОБОСНОВАНИЕ[^\n]*", r"(?:5\.\s*ДЕЙСТВИЕ|6\.\s*ДОПОЛНИТЕЛЬНЫЙ)", text)
+    rationale = _section(r"(?:[*_`#]+\s*)?4\.\s*(?:[*_`#]+\s*)?ОБОСНОВАНИЕ", r"(?:[*_`#]+\s*)?(?:5\.\s*ДЕЙСТВИЕ|6\.\s*ДОПОЛНИТЕЛЬНЫЙ)", text)
 
-    entry = _num(_search(r"Вход:\s*([\d.,\s]+)", text))
-    stop_loss = _num(_search(r"Стоп-лосс:\s*([\d.,\s]+)", text))
-    tp1 = _num(_search(r"Тейк-профит\s*1:\s*([\d.,\s]+)", text))
-    tp2 = _num(_search(r"Тейк-профит\s*2:\s*([\d.,\s]+)", text))
-    tp3 = _num(_search(r"Тейк-профит\s*3:\s*([\d.,\s]+)", text))
+    entry = _label_num(text, [r"Вход", r"Entry"])
+    stop_loss = _label_num(text, [r"Стоп[- ]?лосс", r"Stop[- ]?loss", r"SL"])
+    tp1 = _label_num(text, [r"Тейк[- ]?профит\s*(?:№\s*)?1", r"TP\s*1", r"TP1"])
+    tp2 = _label_num(text, [r"Тейк[- ]?профит\s*(?:№\s*)?2", r"TP\s*2", r"TP2"])
+    tp3 = _label_num(text, [r"Тейк[- ]?профит\s*(?:№\s*)?3", r"TP\s*3", r"TP3"])
 
-    position_section = _section(r"5\.\s*ДЕЙСТВИЕ С ПОЗИЦИЕЙ[^\n]*", r"6\.\s*ДОПОЛНИТЕЛЬНЫЙ", text)
+    position_section = _section(r"(?:[*_`#]+\s*)?5\.\s*(?:[*_`#]+\s*)?ДЕЙСТВИЕ С ПОЗИЦИЕЙ", r"(?:[*_`#]+\s*)?6\.\s*ДОПОЛНИТЕЛЬНЫЙ", text)
     position_action = None
     if position_section:
         action_m = re.search(
@@ -96,10 +109,10 @@ def parse_signal_response(response_text: str) -> Signal:
             position_section, re.IGNORECASE
         )
         position_action = action_m.group(1) if action_m else None
-    position_new_sl = _num(_search(r"Нов(?:ый|ая) стоп-лосс:\s*([\d.,\s]+)", text))
-    position_new_target = _num(_search(r"Нов(?:ая|ый) цель:\s*([\d.,\s]+)", text))
+    position_new_sl = _num(_search(r"Нов(?:ый|ая) стоп-лосс(?:[*_]+)?\s*[:=–—-]\s*([\d.,\s]+)", text))
+    position_new_target = _num(_search(r"Нов(?:ая|ый) цель(?:[*_]+)?\s*[:=–—-]\s*([\d.,\s]+)", text))
 
-    liquidity = _search(r"Оценка ликвидности:\s*(высокая|средняя|низкая)", text)
+    liquidity = _search(r"(?:[*_]+)?Оценка ликвидности(?:[*_]+)?\s*[:=–—-]?\s*(высокая|средняя|низкая)", text)
     recommended_size = _num(_search(r"Рекомендуемый размер позиции[:\s\[]*([\d.,\s]+)", text))
     max_leverage = _num(_search(r"Максимальное рекомендуемое плечо:\s*([\d.,\s]+)", text))
 

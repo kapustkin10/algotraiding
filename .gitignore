@@ -1,7 +1,6 @@
 # Секреты и конфиги
 .env
 .env.*
-!.env.example
 config/secrets.json
 
 # Python
@@ -38,4 +37,3 @@ data/prompts/*.txt
 .DS_Store
 Thumbs.db
 
-.env.example

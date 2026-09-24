@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import re
 
 import pandas as pd
 
@@ -192,23 +193,57 @@ class AnalysisService:
         return signal
 
     def build_prompt(self, snapshot, position_info: str = "", news_info: str = "") -> str:
-        out = [f"MARKET {snapshot.symbol}", f"UTC={snapshot.collected_at.isoformat()}"]
+        # Keep the model input compact: latest indicators + exactly five latest candles per TF.
+        # The previous dict repr was unnecessarily verbose and made reasoning/output limits easier to hit.
+        out = [
+            f"MARKET={snapshot.symbol}",
+            f"UTC={snapshot.collected_at.isoformat()}",
+            "IMPORTANT: The POSITION block is mandatory and must be considered in the decision.",
+        ]
+        scanner = PatternScanner(self.patterns)
         for tf, df in snapshot.frames.items():
             x = df.iloc[-1]
             ls, ss = self._tf_score(df)
-            recent = df.tail(5)[["open", "high", "low", "close", "volume"]].round(6).to_dict("records")
-            pattern_result = PatternScanner(self.patterns).scan(df[["open", "high", "low", "close"]].to_dict("records"))
-            pattern_text = ", ".join(f"{p['name']}:{p['direction']}" for p in pattern_result.get("patterns", [])) or "нет"
+            pattern_result = scanner.scan(df[["open", "high", "low", "close"]].to_dict("records"))
+            pattern_text = ", ".join(
+                f"{p['name']}:{p['direction']}" for p in pattern_result.get("patterns", [])
+            ) or "нет"
+
+            recent_parts = []
+            for row in df.tail(5).itertuples(index=False):
+                recent_parts.append(
+                    f"{row.timestamp.isoformat()} O={float(row.open):.6g} "
+                    f"H={float(row.high):.6g} L={float(row.low):.6g} "
+                    f"C={float(row.close):.6g} V={float(row.volume):.6g}"
+                )
             out.extend([
                 f"[{tf}]",
-                f"O={x.open} H={x.high} L={x.low} C={x.close} V={x.volume}",
-                f"RSI={x.rsi:.2f} MACD={x.macd:.5f}/{x.macd_signal:.5f}/{x.macd_hist:.5f}",
-                f"SMA={x.sma_7:.4f}/{x.sma_14:.4f}/{x.sma_28:.4f} EMA={x.ema_9:.4f}/{x.ema_21:.4f}",
-                f"VOLMA={x.volume_sma_5:.4f}/{x.volume_sma_10:.4f} SCORE={ls:.1f}/{ss:.1f}",
+                f"LAST O={float(x.open):.6g} H={float(x.high):.6g} "
+                f"L={float(x.low):.6g} C={float(x.close):.6g} V={float(x.volume):.6g}",
+                f"RSI={float(x.rsi):.2f} MACD={float(x.macd):.5f}/{float(x.macd_signal):.5f}/{float(x.macd_hist):.5f}",
+                f"SMA={float(x.sma_7):.4f}/{float(x.sma_14):.4f}/{float(x.sma_28):.4f} "
+                f"EMA={float(x.ema_9):.4f}/{float(x.ema_21):.4f}",
+                f"VOLMA={float(x.volume_sma_5):.4f}/{float(x.volume_sma_10):.4f} SCORE={ls:.1f}/{ss:.1f}",
                 f"PATTERNS={pattern_text}",
-                f"RECENT={recent}",
+                "RECENT=" + " | ".join(recent_parts),
             ])
-        out.extend(["[POSITION]", position_info or "Нет открытой позиции.", "[NEWS]", news_info or "Новости не предоставлены."])
+
+        normalized_position = (position_info or "").strip()
+        if not normalized_position:
+            normalized_position = "Нет открытой позиции."
+        normalized_news = (news_info or "").strip()
+        if not normalized_news:
+            normalized_news = "Новости не предоставлены."
+
+        out.extend([
+            "[POSITION]",
+            normalized_position,
+            "[NEWS]",
+            normalized_news,
+            "",
+            "FINAL OUTPUT RULE: Return the complete required six-section answer. "
+            "For LONG/SHORT all five levels are mandatory. If any level is missing, use WAIT.",
+        ])
         return "\n".join(out)
 
     async def analyze(self, snapshot, position_info: str = "", news_info: str = "", technical: TechnicalResult | None = None) -> AnalysisResult:
@@ -219,9 +254,31 @@ class AnalysisService:
             raise AIError("AI-клиент не настроен")
         prompt = self.build_prompt(snapshot, position_info, news_info)
         raw = await self.ai.ask(prompt)
+        self.validate_ai_response_shape(raw, position_info)
         signal = parse_signal_response(raw)
         self.validate_signal(signal)
         return AnalysisResult(signal, prompt, raw, datetime.now(timezone.utc))
+
+    @staticmethod
+    def validate_ai_response_shape(raw: str, position_info: str = "") -> None:
+        text = raw or ""
+        required = [
+            r"(?:^|\n)\s*[*_`#-]*\s*1\.\s*ОБЩАЯ\s+КАРТИНА",
+            r"(?:^|\n)\s*[*_`#-]*\s*2\.\s*СИГНАЛ",
+            r"(?:^|\n)\s*[*_`#-]*\s*3\.\s*КЛЮЧЕВЫЕ\s+УРОВНИ",
+            r"(?:^|\n)\s*[*_`#-]*\s*4\.\s*ОБОСНОВАНИЕ",
+            r"(?:^|\n)\s*[*_`#-]*\s*5\.\s*ДЕЙСТВИЕ\s+С\s+ПОЗИЦИЕЙ",
+            r"(?:^|\n)\s*[*_`#-]*\s*6\.\s*ДОПОЛНИТЕЛЬНЫЙ\s+ФИЛЬТР",
+        ]
+        missing = [
+            pattern for pattern in required
+            if not re.search(pattern, text, re.IGNORECASE | re.UNICODE)
+        ]
+        if missing:
+            raise AIError("AI вернул неполный/неструктурированный ответ: отсутствуют обязательные разделы.")
+
+        if re.search(r"(?i)\b(?:None|N/?A)\b", text):
+            raise AIError("AI вернул недопустимые пустые значения (None/N/A).")
 
     @staticmethod
     def validate_signal(s: Signal) -> None:
