@@ -84,9 +84,22 @@ class AlgoBot:
 
     @staticmethod
     def signal_text(symbol, signal, trade, ai=True):
+        # Technical and AI proposals intentionally have different Telegram
+        # presentation. The AI message keeps the full trading block; the
+        # technical-only message contains only the technical signal and entry.
+        if not ai:
+            header = (
+                "🧪 ТЕХНИЧЕСКИЙ СИГНАЛ (БЕЗ AI)\n\n"
+                f"📊 {symbol}\n\n"
+                f"Сигнал: {signal.direction}\n"
+            )
+            levels = f"Вход: {signal.entry}\n" if signal.direction in {"LONG", "SHORT"} else ""
+            body = signal.rationale or signal.overview
+            return header + levels + (f"\n{body}" if body else "")
+
         direction = signal.direction if trade.direction_mode == "AI" else trade.direction_mode
         header = (
-            ("🤖 AI СИГНАЛ" if ai else "🧪 ТЕХНИЧЕСКИЙ СИГНАЛ (БЕЗ AI)") + "\n\n"
+            "🤖 AI СИГНАЛ\n\n"
             f"📊 {symbol}\n\n"
             f"Сигнал: {signal.direction}\n"
         )

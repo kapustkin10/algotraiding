@@ -134,6 +134,7 @@ class AnalysisService:
         )
         text = (
             "🧪 ТЕХНИЧЕСКИЙ АНАЛИЗ\n\n"
+            f"📊 {snapshot.symbol}\n\n"
             f"Направление: {direction}\n"
             f"LONG score: {long_score:.1f}\n"
             f"SHORT score: {short_score:.1f}\n"
