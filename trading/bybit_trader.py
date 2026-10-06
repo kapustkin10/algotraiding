@@ -24,13 +24,7 @@ class BybitTrader:
         return await asyncio.to_thread(fn, **kwargs)
 
     async def get_positions(self, symbol: str | None = None):
-        """Get open linear positions reliably for mainnet/testnet/demo.
 
-        Important: Demo Trading supports this endpoint, but we deliberately do
-        not send ``limit=200`` here. The endpoint defaults to a valid limit and
-        omitting optional parameters avoids an unnecessary source of 400s on
-        some demo-account/API combinations.
-        """
         import hashlib
         import hmac
         import time
@@ -43,9 +37,6 @@ class BybitTrader:
         if self.category != "linear":
             raise RuntimeError(f"Bybit positions: unsupported category={self.category}")
 
-        # First use the official pybit connector with the minimal documented
-        # request. If that fails, make the exact same V5 request directly. This
-        # protects the analysis cycle from connector-specific request issues.
         requests_to_try: list[dict] = []
         if normalized:
             requests_to_try.append({"category": "linear", "symbol": normalized})

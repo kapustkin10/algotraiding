@@ -33,8 +33,6 @@ class AnalysisResult:
 
 
 class AnalysisService:
-    """Technical gate first; AI is called only after the gate passes."""
-
     def __init__(self, ai: ProvodClient | None = None):
         self.ai = ai
         self.patterns: list[dict] = [
@@ -57,12 +55,8 @@ class AnalysisService:
         short_score = 0.0
         close = float(x.close)
 
-        # Trend versus moving averages.
         for col in ("sma_7", "sma_14", "sma_28", "ema_9", "ema_21"):
             value = x[col]
-            # A long timeframe may not have enough candles for SMA28.
-            # Do not turn an unavailable indicator into an exception or a
-            # false bullish/bearish point.
             if value is None or not pd.notna(value):
                 continue
             v = float(value)
@@ -71,13 +65,11 @@ class AnalysisService:
             elif close < v:
                 short_score += 1
 
-        # MACD direction and histogram.
         if float(x.macd) > float(x.macd_signal) and float(x.macd_hist) > 0:
             long_score += 2
         elif float(x.macd) < float(x.macd_signal) and float(x.macd_hist) < 0:
             short_score += 2
 
-        # RSI: avoid treating extreme overbought/oversold as a blind entry.
         rsi = float(x.rsi)
         if 52 <= rsi < 70:
             long_score += 1
@@ -135,6 +127,7 @@ class AnalysisService:
         text = (
             "🧪 ТЕХНИЧЕСКИЙ АНАЛИЗ\n\n"
             f"📊 {snapshot.symbol}\n\n"
+            f"💰 Цена: {float(snapshot.frames['1h'].iloc[-1].close):.4f}\n\n"
             f"Направление: {direction}\n"
             f"LONG score: {long_score:.1f}\n"
             f"SHORT score: {short_score:.1f}\n"
@@ -148,12 +141,10 @@ class AnalysisService:
         return TechnicalResult(long_score, short_score, diff, direction, consensus, total, should, text)
 
     def technical_signal(self, snapshot, technical: TechnicalResult | None = None) -> Signal | None:
-        """Build a deterministic trade proposal from the technical gate, without AI."""
         technical = technical or self.technical(snapshot)
         if not technical.should_call_ai or technical.direction not in {"LONG", "SHORT"}:
             return None
 
-        # Use 1h as execution frame and 4h as structural confirmation when available.
         frames = [snapshot.frames[k] for k in ("1h", "4h") if k in snapshot.frames]
         if not frames:
             frames = list(snapshot.frames.values())[:2]

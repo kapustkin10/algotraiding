@@ -84,9 +84,6 @@ class AlgoBot:
 
     @staticmethod
     def signal_text(symbol, signal, trade, ai=True):
-        # Technical and AI proposals intentionally have different Telegram
-        # presentation. The AI message keeps the full trading block; the
-        # technical-only message contains only the technical signal and entry.
         if not ai:
             header = (
                 "🧪 ТЕХНИЧЕСКИЙ СИГНАЛ (БЕЗ AI)\n\n"
@@ -175,9 +172,6 @@ class AlgoBot:
                         await self.notify(account, self.signal_text(state.symbol, signal, state.trade, ai=False), signal_keyboard())
                     return
 
-                # Position state is mandatory for the AI prompt. An empty list is
-                # valid (the AI must know that there is no open position), but an
-                # API error is fatal for this AI cycle and must not be bypassed.
                 positions = await account.trader.get_positions(state.symbol)
                 position_info = self.position_text(positions) if positions else "Нет открытой позиции."
                 result = await account.analysis.analyze(snapshot, position_info, technical=technical)

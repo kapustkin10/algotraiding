@@ -68,22 +68,7 @@ class Settings:
     stats_csv: str = env("STATS_CSV_FILE", "data/statistics/trades.csv")
 
     def account(self, name: str) -> AccountConfig:
-        """Build one completely isolated account configuration.
 
-        Preferred convention:
-          TELEGRAM_CHAT_<NAME>
-          BYBIT_API_KEY_<NAME>
-          BYBIT_SECRET_KEY_<NAME>
-          BYBIT_ENV_<NAME>
-          BYBIT_API_VERSION_<NAME>
-          BYBIT_CATEGORY_<NAME>
-          PROVOD_API_KEY_<NAME>
-          PROVOD_BASE_URL_<NAME>
-          PROVOD_MODEL_<NAME>
-          PROVOD_MAX_TOKENS_<NAME>
-
-        Legacy BYBIT_<NAME>_* variables are accepted as a migration fallback.
-        """
         upper = name.upper()
 
         chat_id = env(f"TELEGRAM_CHAT_{upper}")
