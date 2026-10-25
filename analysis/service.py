@@ -91,7 +91,7 @@ class AnalysisService:
 
         return round(long_score, 1), round(short_score, 1)
 
-    def technical(self, snapshot) -> TechnicalResult:
+    def technical(self, snapshot, mexc_snapshot=None) -> TechnicalResult:
         scores: dict[str, tuple[float, float]] = {}
         lines: list[str] = []
         scanner = PatternScanner(self.patterns)
@@ -124,10 +124,11 @@ class AnalysisService:
             if should else
             f"разница {abs(diff):.1f} < 3.0 или консенсус {consensus}/{total} < 3"
         )
+        price_frame = snapshot.frames["1h"] if "1h" in snapshot.frames else next(iter(snapshot.frames.values()))
         text = (
             "🧪 ТЕХНИЧЕСКИЙ АНАЛИЗ\n\n"
             f"📊 {snapshot.symbol}\n\n"
-            f"💰 Цена: {float(snapshot.frames['1h'].iloc[-1].close):.4f}\n\n"
+            f"💰 Цена: {float(price_frame.iloc[-1].close):.8g}\n\n"
             f"Направление: {direction}\n"
             f"LONG score: {long_score:.1f}\n"
             f"SHORT score: {short_score:.1f}\n"
@@ -138,6 +139,41 @@ class AnalysisService:
             + "\n".join(lines)
             + f"\n\nРешение: {decision}\nПричина: {reason}"
         )
+
+        # MEXC Spot is analyzed independently; it never changes the Bybit signal gate.
+        if mexc_snapshot is not None:
+            mexc_lines = ["\n\n🟣 MEXC SPOT — ОТДЕЛЬНЫЙ АНАЛИЗ"]
+            mexc_long_consensus = mexc_short_consensus = mexc_count = 0
+            for tf in snapshot.frames:
+                if tf not in mexc_snapshot.frames:
+                    continue
+                df = mexc_snapshot.frames[tf]
+                mexc_long, mexc_short = self._tf_score(df)
+                pattern_result = scanner.scan(df[["open", "high", "low", "close"]].to_dict("records"))
+                mexc_long = round(mexc_long + float(pattern_result.get("total_long", 0)), 1)
+                mexc_short = round(mexc_short + float(pattern_result.get("total_short", 0)), 1)
+                names = ", ".join(
+                    f"{p['name']}:{p['direction']}" for p in pattern_result.get("patterns", [])
+                ) or "нет"
+                if mexc_long > mexc_short:
+                    mexc_long_consensus += 1
+                elif mexc_short > mexc_long:
+                    mexc_short_consensus += 1
+                mexc_count += 1
+                mexc_lines.append(
+                    f"{tf}: LONG {mexc_long:.1f} | SHORT {mexc_short:.1f} | паттерны: {names}"
+                )
+            if mexc_count:
+                mexc_lines.append(
+                    f"MEXC Spot консенсус по ТФ: LONG {mexc_long_consensus}/{mexc_count} | "
+                    f"SHORT {mexc_short_consensus}/{mexc_count}"
+                )
+            for tf, error in getattr(mexc_snapshot, "errors", {}).items():
+                mexc_lines.append(f"{tf}: данные MEXC недоступны ({error})")
+            if not mexc_count and not getattr(mexc_snapshot, "errors", {}):
+                mexc_lines.append("Данные MEXC Spot не получены.")
+            text += "\n" + "\n".join(mexc_lines)
+
         return TechnicalResult(long_score, short_score, diff, direction, consensus, total, should, text)
 
     def technical_signal(self, snapshot, technical: TechnicalResult | None = None) -> Signal | None:

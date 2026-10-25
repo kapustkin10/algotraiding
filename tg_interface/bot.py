@@ -10,6 +10,7 @@ from telegram.ext import Application, ApplicationBuilder, CommandHandler, Contex
 from config import settings
 from core.state import StateStore, TIMEFRAME_INTERVALS
 from market.service import MarketService
+from market.mexc_spot import fetch_spot_snapshot
 from analysis.service import AnalysisService
 from trading.service import TradingService
 from tg_interface.ui import (
@@ -27,6 +28,7 @@ class AlgoBot:
         self.state = StateStore(settings.default_symbol)
         self.app: Application | None = None
         self.tasks: list[asyncio.Task] = []
+        self._admin_sent_at: dict[str, float] = {}
 
     def account_by_chat(self, chat_id):
         sid = str(chat_id)
@@ -60,11 +62,19 @@ class AlgoBot:
             )
 
     async def admin(self, text):
-        if settings.admin_chat_id:
-            try:
-                await self.send(settings.admin_chat_id, text)
-            except Exception:
-                log.exception("Admin notification failed")
+        # Admin receives errors only. Suppress identical repeated errors for 5 minutes
+        # so a persistent external API failure cannot flood the admin chat each cycle.
+        if not settings.admin_chat_id:
+            return
+        now = time.monotonic()
+        last = self._admin_sent_at.get(text, 0.0)
+        if now - last < 300:
+            return
+        self._admin_sent_at[text] = now
+        try:
+            await self.send(settings.admin_chat_id, text)
+        except Exception:
+            log.exception("Admin notification failed")
 
     async def notify(self, account, text, keyboard=None):
         try:
@@ -72,7 +82,6 @@ class AlgoBot:
         except Exception as exc:
             log.exception("Telegram notification failed for %s", account.name)
             await self.admin(f"❌ TELEGRAM ERROR | {account.name} | {type(exc).__name__}: {exc}")
-        await self.admin(f"👤 {account.name}\n{text}")
 
     def trader(self, account):
         return TradingService(
@@ -133,7 +142,19 @@ class AlgoBot:
                     category=account.bybit_category,
                     candles_limit=settings.candles_limit,
                 )
-                technical = account.analysis.technical(snapshot)
+                # MEXC Spot is public market data; it has no effect on the Bybit
+                # signal filter and is appended only as an independent analysis.
+                mexc_snapshot = await fetch_spot_snapshot(
+                    state.symbol, state.timeframes, candles_limit=settings.candles_limit
+                )
+                if mexc_snapshot.errors:
+                    error_summary = " | ".join(
+                        f"{tf}: {error}" for tf, error in mexc_snapshot.errors.items()
+                    )
+                    await self.admin(
+                        f"❌ MEXC SPOT DATA ERROR | {account.name} | {state.symbol} | {error_summary}"
+                    )
+                technical = account.analysis.technical(snapshot, mexc_snapshot=mexc_snapshot)
                 await self.notify(account, technical.text, main_keyboard(state.ai_enabled))
 
                 # AI is optional and isolated per account. Technical analysis is always first.
@@ -189,6 +210,7 @@ class AlgoBot:
                 self.state.clear_signal(uid)
                 msg = f"❌ ОШИБКА АНАЛИЗА | {account.name} | {type(exc).__name__}: {exc}"
                 log.exception(msg)
+                await self.admin(msg)
                 await self.notify(account, msg, main_keyboard(state.ai_enabled))
 
     async def auto_loop(self, account):
