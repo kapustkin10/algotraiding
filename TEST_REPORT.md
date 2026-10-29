@@ -1,31 +1,42 @@
-# Test report — MEXC Spot integration
+# Отчёт о проверке устойчивости AlgoTrading
 
-Date: 2026-10-20
+Дата проверки: 2026-10-29
 
-## Automated tests
+## Автоматические тесты
 
-Command: `python -m unittest discover -s tests -v`
+Команда:
 
-Result: **11/11 tests passed**.
+```bash
+python -m unittest discover -s tests -v
+```
 
-Coverage:
-- MEXC REST timeframe mapping matches the published REST interval enum.
-- OHLCV parsing, numeric conversion, timestamp ordering, and output schema.
-- Request limit clamping (100–1000 candles).
-- HTTP/network errors and MEXC error/empty payloads.
-- Indicator calculation and readiness checks.
-- Unsupported timeframes reported without making an API request.
-- One failing MEXC timeframe does not discard successful timeframes.
-- MEXC technical report is separate from Bybit scoring and does not change the Bybit signal gate.
-- MEXC data errors appear in the technical report without crashing analysis.
-- Legacy technical analysis still works when no MEXC snapshot is supplied.
+Результат: **22/22 теста пройдены**.
 
-## Static validation
+Проверено:
 
-Command: `python -m compileall -q .`
+- парсинг OHLCV MEXC, сортировка свечей, типы колонок и лимиты количества свечей;
+- расчёт индикаторов и работа технического анализа с MEXC и без него;
+- ошибки MEXC не ломают Bybit-анализ и не изменяют торговый фильтр Bybit;
+- независимые запросы для разных монет (например, BTCUSDT и GRAMUSDT); общий кэш рыночных данных не используется;
+- временные TLS/сетевые ошибки повторяются не более 3 попыток;
+- HTTP 5xx повторяется ограниченно, HTTP 4xx (кроме 429) не повторяется;
+- HTTP 429 учитывает `Retry-After` и включает общую паузу запросов MEXC в текущем процессе;
+- HTTP 418 прекращает повторы, чтобы не усугублять возможную IP-блокировку;
+- отказ одного таймфрейма не отбрасывает успешно полученные остальные таймфреймы;
+- Telegram transport retries ограничены тремя попытками;
+- Telegram `RetryAfter` соблюдается;
+- одинаковые ошибки админки подавляются на 5 минут;
+- компиляция всех Python-файлов проходит.
 
-Result: passed.
+## Защита от сетевых всплесков
 
-## Important limitation
+- MEXC-запросы ограничены тремя одновременными запросами в рамках процесса.
+- Между стартами запросов MEXC применяется минимальный интервал 100 мс.
+- При HTTP 429 процесс делает паузу с учётом `Retry-After`.
+- Автоматические циклы аккаунтов разнесены по времени внутри интервала, чтобы не запускать запросы всех аккаунтов одновременно.
+- Общего кэша нет: каждый аккаунт анализирует свою выбранную монету; одинаковые данные разных аккаунтов не подменяются друг другом.
+- Если технический отчёт не удалось доставить в Telegram после повторов, вызов AI для этого цикла пропускается.
 
-The runtime environment used for this test does not have the Telegram, pybit, or OpenAI SDK packages installed, and direct outbound access to `api.mexc.com` is blocked. Therefore these tests use mocked HTTP responses; they do **not** claim a live MEXC API check, Telegram polling test, Bybit order test, or Provod model call. Install dependencies from `requirements.txt` and run the bot in a non-trading/demo setup before deployment.
+## Ограничения проверки
+
+Тесты используют поддельные HTTP-ответы и тестовые исключения. В среде проверки отсутствуют реальные SDK Telegram, pybit и OpenAI, а также не выполнялись реальные запросы к MEXC/Telegram/Bybit/Provod. Поэтому отчёт не утверждает, что live-соединения, polling Telegram или торговые ордера были проверены. Перед production-деплоем рекомендуется сначала запустить версию в режиме Bybit Demo и проверить логи Railway.

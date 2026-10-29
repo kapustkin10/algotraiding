@@ -5,6 +5,7 @@ import logging
 import time
 
 from telegram import Update
+from telegram.error import NetworkError, RetryAfter
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 from config import settings
@@ -34,6 +35,24 @@ class AlgoBot:
         sid = str(chat_id)
         return next((a for a in self.accounts if a.telegram_chat_id == sid), None)
 
+    async def _send_with_retry(self, chat_id, text, reply_markup=None):
+        """Retry only transient Telegram transport failures, never user/API errors."""
+        for attempt in range(3):
+            try:
+                await self.app.bot.send_message(
+                    chat_id=chat_id, text=text, reply_markup=reply_markup
+                )
+                return
+            except RetryAfter as exc:
+                if attempt >= 2:
+                    raise
+                wait = max(0.5, float(getattr(exc, "retry_after", 1)))
+                await asyncio.sleep(wait)
+            except NetworkError:
+                if attempt >= 2:
+                    raise
+                await asyncio.sleep(0.5 * (2 ** attempt))
+
     async def send(self, chat_id, text, reply_markup=None):
         if not self.app or not chat_id:
             return
@@ -41,8 +60,8 @@ class AlgoBot:
         limit = 4000
         text = str(text)
         if len(text) <= limit:
-            await self.app.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
-            return
+            await self._send_with_retry(chat_id, text, reply_markup)
+            return True
         parts = []
         remaining = text
         while remaining:
@@ -55,22 +74,28 @@ class AlgoBot:
             parts.append(remaining[:cut])
             remaining = remaining[cut:].lstrip("\n")
         for index, part in enumerate(parts):
-            await self.app.bot.send_message(
-                chat_id=chat_id,
-                text=part,
+            await self._send_with_retry(
+                chat_id, part,
                 reply_markup=reply_markup if index == len(parts) - 1 else None,
             )
+        return True
 
-    async def admin(self, text):
-        # Admin receives errors only. Suppress identical repeated errors for 5 minutes
-        # so a persistent external API failure cannot flood the admin chat each cycle.
+    async def admin(self, text, dedupe_key=None):
+        # Admin receives errors only. Deduplicate by failure class, not full text,
+        # because TLS/DNS error strings often contain changing low-level details.
         if not settings.admin_chat_id:
             return
         now = time.monotonic()
-        last = self._admin_sent_at.get(text, 0.0)
+        key = dedupe_key or str(text).split(" | ", 1)[0]
+        last = self._admin_sent_at.get(key, 0.0)
         if now - last < 300:
             return
-        self._admin_sent_at[text] = now
+        self._admin_sent_at[key] = now
+        # Keep this dictionary bounded in a long-running process.
+        if len(self._admin_sent_at) > 500:
+            self._admin_sent_at = {
+                k: v for k, v in self._admin_sent_at.items() if now - v < 1800
+            }
         try:
             await self.send(settings.admin_chat_id, text)
         except Exception:
@@ -79,9 +104,14 @@ class AlgoBot:
     async def notify(self, account, text, keyboard=None):
         try:
             await self.send(account.telegram_chat_id, text, keyboard)
+            return True
         except Exception as exc:
             log.exception("Telegram notification failed for %s", account.name)
-            await self.admin(f"❌ TELEGRAM ERROR | {account.name} | {type(exc).__name__}: {exc}")
+            await self.admin(
+                f"❌ TELEGRAM ERROR | {account.name} | {type(exc).__name__}: {exc}",
+                dedupe_key="telegram-network-error" if isinstance(exc, NetworkError) else f"telegram:{account.name}:{type(exc).__name__}",
+            )
+            return False
 
     def trader(self, account):
         return TradingService(
@@ -152,10 +182,18 @@ class AlgoBot:
                         f"{tf}: {error}" for tf, error in mexc_snapshot.errors.items()
                     )
                     await self.admin(
-                        f"❌ MEXC SPOT DATA ERROR | {account.name} | {state.symbol} | {error_summary}"
+                        f"❌ MEXC SPOT DATA ERROR | {account.name} | {state.symbol} | {error_summary}",
+                        dedupe_key=f"mexc:{state.symbol}:{','.join(sorted(mexc_snapshot.errors))}",
                     )
                 technical = account.analysis.technical(snapshot, mexc_snapshot=mexc_snapshot)
-                await self.notify(account, technical.text, main_keyboard(state.ai_enabled))
+                technical_delivered = await self.notify(
+                    account, technical.text, main_keyboard(state.ai_enabled)
+                )
+                # Do not spend on AI or prepare a trade if the mandatory technical
+                # report could not be delivered because Telegram is unreachable.
+                if not technical_delivered:
+                    self.state.clear_signal(uid)
+                    return
 
                 # AI is optional and isolated per account. Technical analysis is always first.
                 if not technical.should_call_ai:
@@ -210,14 +248,19 @@ class AlgoBot:
                 self.state.clear_signal(uid)
                 msg = f"❌ ОШИБКА АНАЛИЗА | {account.name} | {type(exc).__name__}: {exc}"
                 log.exception(msg)
-                await self.admin(msg)
+                await self.admin(msg, dedupe_key=f"analysis:{account.name}:{type(exc).__name__}")
                 await self.notify(account, msg, main_keyboard(state.ai_enabled))
 
-    async def auto_loop(self, account):
+    async def auto_loop(self, account, account_index=0):
         interval = settings.analysis_interval_minutes * 60
+        # Spread accounts through the configured interval instead of making all
+        # accounts hit Bybit, MEXC, Provod and Telegram at the same instant.
+        phase = (interval * account_index / max(1, len(self.accounts))) % interval
         while True:
             now = time.time()
-            delay = interval - (now % interval)
+            delay = (phase - (now % interval)) % interval
+            if delay < 0.5:
+                delay = interval
             await asyncio.sleep(delay)
             try:
                 if account.trader is not None:
@@ -317,7 +360,7 @@ class AlgoBot:
                 f"❌ ОШИБКА | {type(exc).__name__}: {exc}",
                 reply_markup=main_keyboard(state.ai_enabled),
             )
-            await self.admin(f"❌ ОШИБКА | {account.name} | {type(exc).__name__}: {exc}")
+            await self.admin(f"❌ ОШИБКА | {account.name} | {type(exc).__name__}: {exc}", dedupe_key=f"handler:{account.name}:{type(exc).__name__}")
 
     async def handle_input(self, update, state, msg, account):
         mode = state.input_mode
@@ -367,7 +410,7 @@ class AlgoBot:
         except Exception as exc:
             state.input_mode = None
             await update.message.reply_text(f"❌ {exc}", reply_markup=signal_keyboard() if state.pending_signal else main_keyboard(state.ai_enabled))
-            await self.admin(f"❌ ОШИБКА ВВОДА | {account.name} | {type(exc).__name__}: {exc}")
+            await self.admin(f"❌ ОШИБКА ВВОДА | {account.name} | {type(exc).__name__}: {exc}", dedupe_key=f"input:{account.name}:{type(exc).__name__}")
 
     async def prepare_order(self, update, account):
         state = self.state.user(update.effective_chat.id)
@@ -478,7 +521,10 @@ class AlgoBot:
         for account in self.accounts:
             if account.config_error:
                 await self.notify(account, f"⚠️ АККАУНТ {account.name} НЕ ЗАПУЩЕН\n{account.config_error}", main_keyboard(False))
-        self.tasks = [asyncio.create_task(self.auto_loop(a)) for a in self.accounts]
+        self.tasks = [
+            asyncio.create_task(self.auto_loop(account, index))
+            for index, account in enumerate(self.accounts)
+        ]
         try:
             await asyncio.Event().wait()
         finally:
